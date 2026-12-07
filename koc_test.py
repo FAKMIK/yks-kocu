@@ -238,6 +238,9 @@ for _candidate_memory_dir in (APP_DIR.parent / "yks_hafiza_kayitlari", APP_DIR.p
         MEMORY_DIR = _candidate_memory_dir
         break
 MAX_MEMORY_CHARS = 4000
+MAX_SCRAPE_BYTES = 5 * 1024 * 1024
+MAX_LOGIN_FAILURES = 5
+_DUMMY_SALT = "00" * 16
 MEMORY_DIR.mkdir(parents=True, exist_ok=True)
 DB_PATH = MEMORY_DIR / "yks_kocu.sqlite3"
 
@@ -276,6 +279,11 @@ def init_db():
                 user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
                 key TEXT NOT NULL, value TEXT NOT NULL, PRIMARY KEY(user_id, key)
             );
+            CREATE TABLE IF NOT EXISTS login_attempts (
+                username TEXT PRIMARY KEY COLLATE NOCASE,
+                failures INTEGER NOT NULL DEFAULT 0,
+                locked_until REAL NOT NULL DEFAULT 0
+            );
             CREATE TABLE IF NOT EXISTS study_rooms (
                 code TEXT PRIMARY KEY, owner_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
                 duration_minutes INTEGER NOT NULL, started_at REAL, created_at REAL NOT NULL
@@ -299,13 +307,8 @@ def create_account(username: str, password: str):
     username = username.strip()
     if not re.fullmatch(r"[A-Za-z0-9_.-]{3,10}", username):
         return None, "Kullanıcı adı 3–10 karakter olmalı; İngilizce harf, rakam, nokta, tire veya alt çizgi kullanın."
-    # Yeni hesaplarda kısa PIN yerine daha güçlü parola kullan.
-    # Mevcut hesapların giriş akışı authenticate() içinde değişmediği için
-    # eski parolalar çalışmaya devam eder.
-    if not isinstance(password, str) or not 8 <= len(password) <= 128:
-        return None, "Parola 8–128 karakter arasında olmalı."
-    if not re.search(r"[A-Za-z]", password) or not re.search(r"\d", password):
-        return None, "Parola en az bir harf ve bir rakam içermeli."
+    if not re.fullmatch(r"\d{4}", password):
+        return None, "Parola tam olarak 4 rakamdan oluşmalı."
     salt = os.urandom(16).hex()
     try:
         with db_connect() as db:
@@ -330,14 +333,43 @@ def create_account(username: str, password: str):
         return None, "Bu kullanıcı adı zaten kayıtlı."
 
 
-def authenticate(username: str, password: str):
-    # The four-digit registration flow can accidentally receive a trailing
-    # space from mobile keyboards or password managers.
-    password = password.strip()
+def login_lock_remaining(username: str) -> int:
+    """Hesap geçici kilitliyse kalan saniyeyi, değilse 0 döndürür."""
     with db_connect() as db:
-        row = db.execute("SELECT id,password_hash,salt FROM users WHERE username=? COLLATE NOCASE", (username.strip(),)).fetchone()
-    if not row or not hmac.compare_digest(password_digest(password, row["salt"]), row["password_hash"]):
+        row = db.execute("SELECT locked_until FROM login_attempts WHERE username=?", (username.strip(),)).fetchone()
+    remaining = (row["locked_until"] - time.time()) if row else 0
+    return int(remaining) + 1 if remaining > 0 else 0
+
+
+def record_login_failure(username: str) -> None:
+    with db_connect() as db:
+        row = db.execute("SELECT failures FROM login_attempts WHERE username=?", (username,)).fetchone()
+        failures = (row["failures"] if row else 0) + 1
+        locked_until = 0.0
+        if failures >= MAX_LOGIN_FAILURES:
+            # 5. hatada 30 sn, sonraki her hatada iki katı; en çok 15 dakika.
+            locked_until = time.time() + min(900, 30 * 2 ** (failures - MAX_LOGIN_FAILURES))
+        db.execute("INSERT INTO login_attempts(username,failures,locked_until) VALUES(?,?,?) "
+                   "ON CONFLICT(username) DO UPDATE SET failures=excluded.failures,locked_until=excluded.locked_until",
+                   (username, failures, locked_until))
+
+
+def authenticate(username: str, password: str):
+    # 4 haneli parolada mobil klavye veya parola yöneticisi sona boşluk ekleyebilir.
+    password = password.strip()
+    username = username.strip()
+    with db_connect() as db:
+        row = db.execute("SELECT id,username,password_hash,salt FROM users WHERE username=? COLLATE NOCASE", (username,)).fetchone()
+    if row and login_lock_remaining(row["username"]):
         return None
+    # Kullanıcı yoksa da aynı süreyi harca: yanıt süresinden hesap varlığı anlaşılmasın.
+    candidate = password_digest(password, row["salt"] if row else _DUMMY_SALT)
+    if not row or not hmac.compare_digest(candidate, row["password_hash"]):
+        if row:
+            record_login_failure(row["username"])
+        return None
+    with db_connect() as db:
+        db.execute("DELETE FROM login_attempts WHERE username=?", (row["username"],))
     return row["id"]
 
 
@@ -533,11 +565,20 @@ def generate_image_response(prompt: str, image) -> str:
     return text.strip()
 
 
+def _checked_pow(base, exponent):
+    if abs(exponent) > 1000 or abs(base) > 1e9:
+        raise ValueError("Üs çok büyük")
+    result = base ** exponent
+    if isinstance(result, complex):
+        raise ValueError("Karmaşık sonuç desteklenmiyor")
+    return result
+
+
 def safe_calculate(expression: str) -> str:
     """JARVIS hesap makinesi: eval kullanmadan temel aritmetiği işler."""
     operations = {ast.Add: lambda a, b: a + b, ast.Sub: lambda a, b: a - b,
                   ast.Mult: lambda a, b: a * b, ast.Div: lambda a, b: a / b,
-                  ast.Pow: lambda a, b: a ** b, ast.Mod: lambda a, b: a % b}
+                  ast.Pow: _checked_pow, ast.Mod: lambda a, b: a % b}
 
     def visit(node):
         if isinstance(node, ast.Constant) and type(node.value) in (int, float):
@@ -552,10 +593,12 @@ def safe_calculate(expression: str) -> str:
             return value
         raise ValueError("Desteklenmeyen işlem")
 
+    if len(expression) > 200:
+        return "İfade çok uzun; 200 karakterin altında tut."
     try:
         answer = visit(ast.parse(expression.replace(",", "."), mode="eval").body)
         return f"İşlemin sonucu: {answer:g}"
-    except (ArithmeticError, SyntaxError, ValueError, OverflowError):
+    except (ArithmeticError, SyntaxError, ValueError, OverflowError, RecursionError, MemoryError):
         return "Bu matematiksel ifadeyi hesaplayamadım. Örnek: hesapla 24 * (3 + 2)"
 
 
@@ -743,10 +786,18 @@ def scrape_link(url: str, max_chars: int = 6000):
             headers={"User-Agent": "Mozilla/5.0 (compatible; YKSKocu/1.0)"},
             timeout=(5, 12),
             allow_redirects=False,
+            stream=True,
         )
         if 300 <= response.status_code < 400:
             return None, "Güvenlik için yönlendiren bağlantılar takip edilmiyor; hedef adresi doğrudan girin."
         response.raise_for_status()
+        body = bytearray()
+        for chunk in response.iter_content(65536):
+            body.extend(chunk)
+            if len(body) > MAX_SCRAPE_BYTES:
+                response.close()
+                return None, "Sayfa 5 MB sınırını aşıyor; okunamadı."
+        response._content = bytes(body)
         content_type = response.headers.get("Content-Type", "").lower()
         if "pdf" in content_type or parsed.path.casefold().endswith(".pdf"):
             try:
@@ -975,7 +1026,7 @@ def render_ypt_bridge(user_id: int) -> None:
     summary[2].metric("7 gün · bu site", f"{local_week // 60} sa {local_week % 60:02d} dk")
     summary[3].metric("7 gün · YPT", f"{ypt_week // 60} sa {ypt_week % 60:02d} dk")
 
-    with st.container(border=True):
+    with hud_panel():
         st.markdown("### 🔗 YPT verisini içeri aktar")
         st.write("YPT için herkese açık resmî bir veri senkronizasyon API'si bulamadım. Bu yüzden hesap parolanı isteyen veya özel uç noktaları kullanan bağlantı kurmuyorum. Uygulama CSV dışa aktarımı sunuyorsa dosyanı burada güvenle içe aktarabilirsin; dosyanın kendisi saklanmaz, yalnızca çalışma satırları hesabına kaydedilir.")
         st.link_button("Resmî YPT sitesini aç", "https://www.yeolpumta.com/")
@@ -1586,7 +1637,14 @@ def render_dashboard(user_id: int, username: str, api_ready: bool = False) -> No
         <span class="ai-portrait-caption">J.A.R.V.I.S. · KİŞİSEL ASİSTAN</span>
       </div>
     """
-    st.markdown(f"""
+    if is_viktor_theme():
+        render_viktor_hero(safe_name=safe_name, today=today, today_name=today_name, exam_countdown=exam_countdown,
+                           today_minutes=today_minutes, today_focus_label=today_focus_label,
+                           daily_target=max(30, weekly_goal // 7), done_count=done_count, task_count=task_count,
+                           review_due=review_due, study_streak=study_streak, insight=insight,
+                           memory_count=len(records), api_ready=api_ready)
+    else:
+      st.markdown(f"""
     <section class="hero-card">
       <div class="hero-copy">
         <div class="hero-badge">PERSONAL SYSTEM · ONLINE</div>
@@ -1796,7 +1854,6 @@ def render_dashboard(user_id: int, username: str, api_ready: bool = False) -> No
                 unsafe_allow_html=True,
             )
         else:
-            import pandas as pd
             focus_frame = pd.DataFrame([{"Gün": labels[d], "Dakika": focus_by_date[d]} for d in dates])
             st.bar_chart(focus_frame, x="Gün", y="Dakika", color="#d45a42", height=230)
         with st.expander("📆 Son 4 haftanın çalışma haritası", expanded=True):
@@ -2159,7 +2216,7 @@ def render_pending_jarvis_action(user_id: int) -> None:
     if not isinstance(pending, dict) or pending.get("user_id") != user_id or pending.get("kind") != "create_study_task":
         return
     task = pending.get("payload", {})
-    with st.container(border=True):
+    with hud_panel():
         st.markdown("### JARVIS görev taslağı · onayını bekliyor")
         st.write(f"**{task.get('date')} · {task.get('day')}** · {task.get('subject')} · {task.get('topic')}")
         st.caption(task.get("target", ""))
@@ -2180,6 +2237,289 @@ def render_pending_jarvis_action(user_id: int) -> None:
         if reject_col.button("Taslağı iptal et", key=f"reject_jarvis_task_{task.get('id')}", use_container_width=True):
             st.session_state.jarvis_pending_action = None
             st.rerun()
+
+
+VIKTOR_THEME = "🛰️ Viktor HUD"
+VIKTOR_FONTS = "@import url('https://fonts.googleapis.com/css2?family=Rajdhani:wght@500;600;700&family=IBM+Plex+Mono:wght@400;500&display=swap');"
+
+
+def hud_panel():
+    """Kenarlıklı konteyner. Streamlit sürümleri bordered konteyneri farklı test-id ile çizdiği için
+    her birine st-key-hud_panel_N sınıfı verilir; Viktor teması paneli bu sınıftan stiller.
+    Sayaç her çalıştırmada main() başında sıfırlanır; böylece döngü içinde de anahtarlar benzersiz kalır."""
+    seq = st.session_state.get("_hud_panel_seq", 0) + 1
+    st.session_state["_hud_panel_seq"] = seq
+    return st.container(border=True, key=f"hud_panel_{seq}")
+
+
+def is_viktor_theme() -> bool:
+    return st.session_state.get("theme_mode") == VIKTOR_THEME
+
+
+# Viktor HUD: koyu kırmızı, köşe ayraçlı paneller, pahlı düğmeler. Tüm kurallar tek blokta;
+# diğer temaların katmanlı CSS'inden sonra enjekte edildiği için onları ezer.
+VIKTOR_CSS = VIKTOR_FONTS + """
+:root { --vk-void:#09060a; --vk-edge:#4d1822; --vk-red:#e8283e; --vk-ember:#ff6a4d; --vk-amber:#ffb454;
+  --vk-text:#f4e8ea; --vk-dim:#a98d94; --vk-ui:'Rajdhani','Bahnschrift','Segoe UI',system-ui,sans-serif;
+  --vk-mono:'IBM Plex Mono','Cascadia Mono',Consolas,monospace;
+  --ink:#f4e8ea !important; --muted:#a98d94 !important; --brand:#e8283e !important; --mint:#ff6a4d !important;
+  --gold:#ffb454 !important; --line:#3a1620 !important; --paper:#09060a !important; }
+html,body,[data-testid="stAppViewContainer"] { background-color:#09060a !important;
+  background-image:radial-gradient(ellipse at 50% -5%,#e8283e24,transparent 46%),linear-gradient(#ffffff05 1px,transparent 1px),linear-gradient(90deg,#ffffff05 1px,transparent 1px) !important;
+  background-size:auto,44px 44px,44px 44px !important; }
+[data-testid="stHeader"] { background:transparent !important; }
+[data-testid="stHeader"] * { color:#a98d94 !important; }
+[data-testid="stAppViewContainer"],[data-testid="stSidebar"] { font-family:var(--vk-ui); }
+[data-testid="stAppViewContainer"] .main,h1,h2,h3,h4,p,label,[data-testid="stCaptionContainer"] { color:var(--vk-text); }
+[data-testid="stMarkdownContainer"] p,label p,[data-testid="stCaptionContainer"] { font-size:1.05rem; font-weight:500; }
+[data-testid="stCaptionContainer"] { color:var(--vk-dim); }
+h1,h2,h3,h4 { font-family:var(--vk-ui) !important; font-weight:700 !important; letter-spacing:.01em !important; }
+[data-testid="stMainBlockContainer"] [data-testid="stHeading"] h2:after { background:var(--vk-red) !important; width:28px !important; height:2px !important; border-radius:0 !important; }
+[data-testid="stMetricValue"],.focus-clock,.home-weather-temp,.bento-value { font-family:var(--vk-mono) !important; font-weight:500 !important; }
+[data-testid="stMetricLabel"] p { color:var(--vk-dim) !important; font-weight:600; }
+
+/* paneller: köşe ayraçları */
+[data-testid="stMetric"],.soft-card,.bento-card,.feature-card,[data-testid="stExpander"],[data-testid="stVerticalBlockBorderWrapper"],[data-testid="stForm"],
+[data-testid="stChatMessage"],.calendar-day,.study-heatmap,.week-empty,.empty-state,.recommendation-card,.feature-active-summary,.vk-panel,[class*="st-key-hud_panel_"],
+.st-key-home_weather_panel,.st-key-home_tasks_panel {
+  --c:var(--vk-red);
+  background:linear-gradient(var(--c),var(--c)) top left/12px 1.5px,linear-gradient(var(--c),var(--c)) top left/1.5px 12px,
+    linear-gradient(var(--c),var(--c)) top right/12px 1.5px,linear-gradient(var(--c),var(--c)) top right/1.5px 12px,
+    linear-gradient(var(--c),var(--c)) bottom left/12px 1.5px,linear-gradient(var(--c),var(--c)) bottom left/1.5px 12px,
+    linear-gradient(var(--c),var(--c)) bottom right/12px 1.5px,linear-gradient(var(--c),var(--c)) bottom right/1.5px 12px,
+    linear-gradient(165deg,#160a10,#0e070a) !important;
+  background-repeat:no-repeat !important; border:1px solid #3a1620 !important; border-radius:2px !important;
+  box-shadow:none !important; backdrop-filter:none !important; }
+.soft-card:before { display:none; }
+.soft-card:hover,.bento-card:hover,[data-testid="stMetric"]:hover { transform:none !important; border-color:#6b2231 !important; }
+[data-testid="stExpander"] details,[data-testid="stExpander"] summary { background:transparent !important; }
+
+/* kenar çubuğu */
+[data-testid="stSidebar"] { background:linear-gradient(180deg,#110609,#0a0508) !important; border-right:1px solid var(--vk-edge) !important; }
+[data-testid="stSidebar"] [data-testid="stRadio"] label { border-radius:0 !important; border-left:2px solid transparent !important; margin:1px 0 !important; }
+[data-testid="stSidebar"] [data-testid="stRadio"] label:has(input:checked) { background:linear-gradient(90deg,#e8283e33,transparent) !important; border-left-color:var(--vk-red) !important; box-shadow:none !important; }
+[data-testid="stSidebar"] [data-testid="stRadio"] label p { font-weight:600 !important; font-size:1.02rem !important; }
+.side-nav-label { color:var(--vk-red) !important; font:500 .72rem var(--vk-mono) !important; letter-spacing:.12em !important; }
+.side-mark,.sidebar-avatar,.studio-mark { border-radius:3px !important; color:#fff !important; box-shadow:0 0 18px #e8283e55 !important;
+  background:linear-gradient(145deg,#ff6a4d,#e8283e 58%,#6e0f20) !important; }
+.sidebar-profile { border-radius:2px !important; border-color:#4d1822 !important; background:#ffffff05 !important; }
+[data-testid="stSidebar"] [data-testid="stMetric"] { background:#150a0f !important; }
+
+/* düğmeler: pahlı köşe */
+.stButton button,.stDownloadButton button,.stLinkButton a,[data-testid="stFormSubmitButton"] button {
+  background:#1b0b11 !important; color:var(--vk-text) !important; border:1px solid var(--vk-red) !important; border-radius:0 !important;
+  clip-path:polygon(0 0,calc(100% - 10px) 0,100% 10px,100% 100%,10px 100%,0 calc(100% - 10px));
+  font-family:var(--vk-ui) !important; font-weight:600 !important; font-size:1rem !important; letter-spacing:.03em; box-shadow:none !important; transform:none !important; filter:none !important; }
+.stButton button:hover,.stDownloadButton button:hover,.stLinkButton a:hover,[data-testid="stFormSubmitButton"] button:hover { background:var(--vk-red) !important; color:#fff !important; border-color:var(--vk-red) !important; }
+.stButton button:focus-visible,.stDownloadButton button:focus-visible,[data-testid="stFormSubmitButton"] button:focus-visible { box-shadow:inset 0 0 0 2px var(--vk-amber) !important; outline:none !important; }
+[data-testid="stSidebar"] .stButton button,[data-testid="stSidebar"] .stDownloadButton button { background:#1b0b11 !important; border-color:#6b2231 !important; }
+.feature-grid .stButton button { clip-path:none; }
+
+/* girdiler */
+.stTextInput input,.stTextArea textarea,.stDateInput input,.stTimeInput input,.stNumberInput input,.stSelectbox [data-baseweb="select"]>div,[data-testid="stChatInput"] textarea {
+  background:#0d060a !important; color:var(--vk-text) !important; border:1px solid #4d1822 !important; border-radius:2px !important; font-family:var(--vk-ui); font-size:1.02rem; }
+[data-testid="stTextInputRootElement"],[data-testid="stNumberInputContainer"],[data-testid="stTextAreaRootElement"] { background:#0d060a !important; border:1px solid #4d1822 !important; border-radius:2px !important; }
+[data-testid="stTextInputRootElement"]:focus-within,[data-testid="stNumberInputContainer"]:focus-within,[data-testid="stTextAreaRootElement"]:focus-within { border-color:var(--vk-amber) !important; box-shadow:0 0 0 1px var(--vk-amber) !important; }
+.stTextInput input:focus,.stTextArea textarea:focus,.stDateInput input:focus,.stNumberInput input:focus { border-color:var(--vk-amber) !important; box-shadow:0 0 0 1px var(--vk-amber) !important; }
+[data-testid="stTabs"] [data-baseweb="tab-list"] { background:#12090d !important; border-radius:0 !important; border:1px solid #3a1620; }
+[data-testid="stTabs"] [data-baseweb="tab"] { border-radius:0 !important; color:var(--vk-dim) !important; font-weight:600; }
+[data-testid="stTabs"] [aria-selected="true"] { background:#2a1119 !important; color:var(--vk-amber) !important; box-shadow:inset 0 -2px var(--vk-red) !important; }
+.st-key-primary_nav_container [data-testid="stRadio"] [role="radiogroup"] { border-bottom:1px solid var(--vk-edge) !important; }
+.st-key-primary_nav_container [data-testid="stRadio"] label { color:var(--vk-dim) !important; }
+.st-key-primary_nav_container [data-testid="stRadio"] label p { font-size:1.05rem !important; font-weight:600 !important; }
+.st-key-primary_nav_container [data-testid="stRadio"] label:has(input:checked) { color:var(--vk-text) !important; }
+.st-key-primary_nav_container [data-testid="stRadio"] label:after,.section-change-indicator:after { background:linear-gradient(90deg,var(--vk-red),var(--vk-amber)) !important; }
+[data-testid="stProgressBar"] > div > div { background:linear-gradient(90deg,var(--vk-red),var(--vk-ember),var(--vk-amber)) !important; border-radius:0 !important; }
+[data-testid="stAlert"] { border-radius:2px !important; }
+.section-kicker,.hero-eyebrow { color:var(--vk-red) !important; font-family:var(--vk-mono) !important; }
+.ambient-hud { display:none; }
+a { color:var(--vk-amber); }
+
+/* uyarılar, seçiciler, açılır liste, expander (Streamlit eski ve yeni DOM'u) */
+[data-testid="stAlertContainer"],[data-testid="stAlert"]:not(:has([data-testid="stAlertContainer"])) { background:#1b0d12 !important; border:1px solid #4d1822 !important; border-left:3px solid var(--vk-amber) !important; border-radius:2px !important; }
+[data-testid="stAlertContainer"] *,[data-testid="stAlert"] * { color:var(--vk-text) !important; }
+[data-testid="stAlertContainer"]:has([data-testid="stAlertContentError"]) { border-left-color:var(--vk-red) !important; }
+[data-testid="stAlertContainer"]:has([data-testid="stAlertContentSuccess"]) { border-left-color:#4fd18b !important; }
+[data-testid="stAlertContainer"]:has([data-testid="stAlertContentInfo"]) { border-left-color:#7fb8e6 !important; }
+[data-testid="stSelectbox"] div:has(> input),[data-testid="stMultiSelect"] div:has(> input),.stSelectbox [data-baseweb="select"]>div { background:#0d060a !important; color:var(--vk-text) !important; border:1px solid #4d1822 !important; border-radius:2px !important; }
+[data-baseweb="popover"] [role="listbox"],[data-baseweb="popover"] [data-baseweb="menu"] { background:#12090d !important; }
+[data-baseweb="popover"] [role="option"] { background:#12090d !important; color:var(--vk-text) !important; }
+[data-baseweb="popover"] [role="option"]:hover,[data-baseweb="popover"] [role="option"][aria-selected="true"] { background:#2a1119 !important; }
+[data-testid="stExpander"] details { border:0 !important; border-radius:0 !important; background:transparent !important; }
+.section-kicker { margin-top:1.5rem !important; }
+.studio-mark svg { display:none; }
+.studio-mark:after { content:"V"; font:700 calc(var(--mark-size,36px)*.62)/1 'Rajdhani','Bahnschrift',system-ui,sans-serif; color:#fff; }
+/* gezinme radyoları: daire yerine sekme/ray görünümü */
+[data-testid="stSidebar"] [data-testid="stRadio"] label > div > div:first-child:not([data-testid="stMarkdownContainer"]),
+.st-key-primary_nav_container [data-testid="stRadio"] label > div > div:first-child:not([data-testid="stMarkdownContainer"]),
+[data-testid="stSidebar"] [data-testid="stRadio"] label > div:first-child:not(:has([data-testid="stMarkdownContainer"])),
+.st-key-primary_nav_container [data-testid="stRadio"] label > div:first-child:not(:has([data-testid="stMarkdownContainer"])) { display:none !important; }
+
+/* üst bant */
+.vk-band { display:flex; align-items:stretch; justify-content:space-between; margin:-.5rem 0 1.2rem; border:1px solid var(--vk-edge); border-top:2px solid var(--vk-red);
+  background:linear-gradient(90deg,#1f0b12,#0f0609 55%,#1f0b12); }
+.vk-band-brand { display:flex; align-items:center; gap:.75rem; padding:.5rem 1rem; font:700 1.05rem var(--vk-ui); letter-spacing:.16em; color:var(--vk-text); white-space:nowrap; }
+.vk-band-brand em { font-style:normal; color:var(--vk-red); }
+.vk-band-cells { display:flex; }
+.vk-cell { display:flex; align-items:center; gap:.55rem; padding:0 1rem; border-left:1px solid var(--vk-edge); font:500 .8rem var(--vk-mono); color:var(--vk-dim); white-space:nowrap; }
+.vk-cell i { width:7px; height:7px; background:var(--vk-amber); }
+.vk-cell i.on { background:var(--vk-red); box-shadow:0 0 10px var(--vk-red); }
+
+/* kontrol odası */
+.vk-greet { font:700 clamp(1.9rem,3.4vw,2.8rem)/1.05 var(--vk-ui); color:var(--vk-text); margin:.1rem 0 .2rem; }
+.vk-sub { color:var(--vk-dim); font:500 1.02rem var(--vk-ui); margin-bottom:.9rem; }
+.vk-panel { padding:.85rem 1rem 1rem; min-height:318px; }
+.vk-panel-head { display:flex; justify-content:space-between; align-items:center; margin-bottom:.7rem; font:700 1.05rem var(--vk-ui); color:var(--vk-text); letter-spacing:.04em; }
+.vk-panel-head span { font:400 .72rem var(--vk-mono); color:var(--vk-dim); }
+.vk-tele-row { padding:.5rem .75rem; margin-bottom:.5rem; border-left:2px solid var(--vk-red); background:#ffffff06; }
+.vk-tele-row small { display:block; color:var(--vk-dim); font:600 .82rem var(--vk-ui); }
+.vk-tele-row b { font:500 1.3rem var(--vk-mono); color:var(--vk-text); }
+.vk-bar { height:3px; margin-top:.35rem; background:#ffffff14; }
+.vk-bar i { display:block; height:100%; background:linear-gradient(90deg,var(--vk-red),var(--vk-amber)); }
+.vk-console { font:400 .92rem/1.75 var(--vk-mono); color:#f0c7ce; }
+.vk-console div { margin-bottom:.35rem; }
+.vk-console .p { color:var(--vk-red); margin-right:.5rem; }
+.vk-console .k { color:var(--vk-dim); display:inline-block; min-width:5.2em; }
+.vk-cursor { display:inline-block; width:.55em; height:1em; background:var(--vk-amber); vertical-align:-.15em; animation:vk-blink 1.1s steps(2,start) infinite; }
+@keyframes vk-blink { to { visibility:hidden; } }
+@media(max-width:760px) { .vk-band-cells .vk-cell:not(:first-child) { display:none; } .vk-band-brand { font-size:.9rem; letter-spacing:.1em; } .vk-panel { min-height:0; } }
+@media(prefers-reduced-motion:reduce) { .vk-cursor { animation:none; } }
+"""
+
+VIKTOR_LOGIN_CSS = VIKTOR_FONTS + """
+[data-testid="stHeader"] { background:transparent !important; }
+[data-testid="stHeader"] * { color:#a98d94 !important; }
+html,body,[data-testid="stAppViewContainer"] { background-color:#09060a !important;
+  background-image:radial-gradient(ellipse at 70% 15%,#e8283e2a,transparent 40%),radial-gradient(ellipse at 15% 90%,#ffb4541a,transparent 36%) !important; }
+[data-testid="stAppViewContainer"]:before { background:radial-gradient(circle,transparent 0 18%,#e8283e38 18.2% 18.6%,transparent 18.8% 34%,#e8283e24 34.2% 34.5%,transparent 34.7% 50%,#ffb45433 50.2% 50.5%,transparent 50.7%) !important; filter:drop-shadow(0 0 50px #e8283e33) !important; }
+[data-testid="stAppViewContainer"]:after { background-image:linear-gradient(#e8283e0e 1px,transparent 1px),linear-gradient(90deg,#e8283e0e 1px,transparent 1px) !important; background-size:48px 48px,48px 48px !important; }
+[data-testid="stAppViewContainer"],[data-testid="stForm"] label,.auth-title,.auth-copy { font-family:'Rajdhani','Bahnschrift','Segoe UI',system-ui,sans-serif !important; }
+[data-testid="stVerticalBlockBorderWrapper"],[class*="st-key-hud_panel_"] { --c:#e8283e;
+  background:linear-gradient(var(--c),var(--c)) top left/16px 2px,linear-gradient(var(--c),var(--c)) top left/2px 16px,linear-gradient(var(--c),var(--c)) top right/16px 2px,linear-gradient(var(--c),var(--c)) top right/2px 16px,
+    linear-gradient(var(--c),var(--c)) bottom left/16px 2px,linear-gradient(var(--c),var(--c)) bottom left/2px 16px,linear-gradient(var(--c),var(--c)) bottom right/16px 2px,linear-gradient(var(--c),var(--c)) bottom right/2px 16px,
+    linear-gradient(165deg,#170a10f0,#0d060af0) !important;
+  background-repeat:no-repeat !important; border:1px solid #3a1620 !important; border-radius:2px !important; box-shadow:0 30px 90px #000b !important; }
+.auth-brand { color:#f4e8ea !important; font-family:'Rajdhani','Bahnschrift',system-ui,sans-serif !important; font-weight:700; letter-spacing:.2em !important; }
+.auth-brand .studio-mark,.auth-brand .side-mark { border-radius:3px !important; background:linear-gradient(145deg,#ff6a4d,#e8283e 58%,#6e0f20) !important; color:#fff !important; box-shadow:0 0 22px #e8283e66 !important; }
+.auth-title { color:#f4e8ea !important; text-shadow:0 0 30px #e8283e44 !important; font-weight:700 !important; }
+.auth-copy { color:#b79ca3 !important; font-size:1.05rem !important; }
+.auth-feature-strip span { border-radius:0 !important; border-color:#4d1822 !important; background:#ffffff06 !important; color:#c9aab1 !important; }
+[data-testid="stForm"] input,[data-testid="stForm"] [data-baseweb="input"],[data-testid="stForm"] [data-testid="stTextInputRootElement"] { border-radius:2px !important; background:#0d060a !important; border-color:#4d1822 !important; }
+[data-testid="stForm"] [data-testid="stTextInputRootElement"]:focus-within { border-color:#ffb454 !important; box-shadow:0 0 0 1px #ffb454 !important; }
+[data-testid="stForm"] input:focus { border-color:#ffb454 !important; box-shadow:0 0 0 1px #ffb454 !important; }
+[data-testid="stForm"] button { background:#e8283e !important; color:#fff !important; border:0 !important; border-radius:0 !important; font-weight:700 !important; letter-spacing:.04em;
+  clip-path:polygon(0 0,calc(100% - 12px) 0,100% 12px,100% 100%,12px 100%,0 calc(100% - 12px)); box-shadow:none !important; }
+[data-testid="stForm"] button:hover { background:#ff4a5f !important; }
+[data-testid="stRadio"] [role="radiogroup"] { border-radius:0 !important; border-color:#4d1822 !important; background:#ffffff05 !important; }
+[data-testid="stRadio"] [role="radiogroup"] label { border-radius:0 !important; }
+[data-testid="stRadio"] [role="radiogroup"] label:has(input:checked) { background:#e8283e !important; color:#fff !important; box-shadow:none !important; }
+[data-testid="stSelectbox"] div:has(> input),.stSelectbox [data-baseweb="select"]>div { background:#0d060a !important; color:#f4e8ea !important; border:1px solid #4d1822 !important; border-radius:2px !important; }
+.studio-mark svg { display:none; }
+.studio-mark:after { content:"V"; font:700 calc(var(--mark-size,36px)*.62)/1 'Rajdhani','Bahnschrift',system-ui,sans-serif; color:#fff; }
+"""
+
+_SPHERE_TEMPLATE = """<!doctype html><html><head><meta charset="utf-8"><style>
+html,body{margin:0;height:100%;background:transparent;overflow:hidden}
+canvas{display:block;width:100%;height:100%}
+.cap{position:absolute;left:0;right:0;bottom:4px;text-align:center;font:600 12px/1 Bahnschrift,'Segoe UI',system-ui,sans-serif;letter-spacing:.24em;color:__ACCENT__}
+</style></head><body><canvas id="c" role="img" aria-label="V.I.C.T.O.R. parçacık küresi"></canvas><div class="cap">__CAPTION__</div><script>
+(function(){
+  var ACCENT="__ACCENT__", SPEED=__SPEED__;
+  var cv=document.getElementById('c'), cx=cv.getContext('2d');
+  var reduce=window.matchMedia&&matchMedia('(prefers-reduced-motion: reduce)').matches;
+  var n=parseInt(ACCENT.slice(1),16), R=n>>16&255, G=n>>8&255, B=n&255;
+  function rgba(a){return 'rgba('+R+','+G+','+B+','+a+')';}
+  var W=0,H=0,dpr=Math.min(window.devicePixelRatio||1,2);
+  function fit(){W=cv.clientWidth;H=cv.clientHeight;cv.width=W*dpr;cv.height=H*dpr;cx.setTransform(dpr,0,0,dpr,0,0);}
+  fit(); addEventListener('resize',function(){fit(); if(reduce)draw(0);});
+  var N=420, pts=[], g=Math.PI*(3-Math.sqrt(5)), i, j;
+  for(i=0;i<N;i++){var y=1-2*(i+.5)/N, r=Math.sqrt(1-y*y), t=g*i; pts.push([Math.cos(t)*r,y,Math.sin(t)*r]);}
+  var nb=pts.map(function(p,a){var d=[];for(var b=0;b<N;b++){if(b===a)continue;var q=pts[b],dx=p[0]-q[0],dy=p[1]-q[1],dz=p[2]-q[2];d.push([dx*dx+dy*dy+dz*dz,b]);}d.sort(function(u,v){return u[0]-v[0];});return [d[0][1],d[1][1]];});
+  function platform(ox,py,S,a){
+    var beam=cx.createLinearGradient(0,py-S*2.1,0,py); beam.addColorStop(0,rgba(0)); beam.addColorStop(1,rgba(.10));
+    cx.fillStyle=beam; cx.beginPath(); cx.moveTo(ox-S*1.0,py); cx.lineTo(ox-S*.7,py-S*2.1); cx.lineTo(ox+S*.7,py-S*2.1); cx.lineTo(ox+S*1.0,py); cx.closePath(); cx.fill();
+    [[1.3,.30,.40,0],[1.0,.23,.28,1],[.62,.14,.22,0]].forEach(function(e){
+      cx.beginPath(); cx.ellipse(ox,py,S*e[0],S*e[1],0,0,Math.PI*2); cx.strokeStyle=rgba(e[2]); cx.lineWidth=1.2;
+      cx.setLineDash(e[3]?[3,7]:[]); cx.lineDashOffset=-a*140; cx.stroke(); });
+    cx.setLineDash([]);
+    for(var k=0;k<48;k++){var th=k/48*Math.PI*2+a*0.6, c=Math.cos(th), s=Math.sin(th), x1=ox+c*S*1.3, y1=py+s*S*.30, x2=ox+c*S*1.38, y2=py+s*S*.33;
+      cx.strokeStyle=rgba(s>0?.55:.18); cx.beginPath(); cx.moveTo(x1,y1); cx.lineTo(x2,y2); cx.stroke();}
+  }
+  var a=0,last=performance.now();
+  function draw(dt){
+    a+=dt*0.00028*SPEED; cx.clearRect(0,0,W,H);
+    var S=Math.min(W*.34,H*.30), ox=W/2, oy=H*.42;
+    platform(ox,oy+S*1.38,S,a);
+    var halo=cx.createRadialGradient(ox,oy,0,ox,oy,S*1.2); halo.addColorStop(0,rgba(.22)); halo.addColorStop(1,rgba(0));
+    cx.fillStyle=halo; cx.fillRect(0,0,W,H);
+    var ca=Math.cos(a), sa=Math.sin(a), tilt=-.38, ct=Math.cos(tilt), st=Math.sin(tilt);
+    var P=pts.map(function(p){var x=p[0]*ca+p[2]*sa, z=-p[0]*sa+p[2]*ca, y2=p[1]*ct-z*st, z2=p[1]*st+z*ct, k=2.2/(2.2-z2*.7);
+      return [ox+x*S*k, oy+y2*S*k, (z2+1)/2];});
+    cx.lineWidth=.7;
+    for(i=0;i<N;i++){for(j=0;j<2;j++){var q=nb[i][j]; if(q<i)continue; var d=Math.min(P[i][2],P[q][2]);
+      cx.strokeStyle=rgba(.05+.26*d); cx.beginPath(); cx.moveTo(P[i][0],P[i][1]); cx.lineTo(P[q][0],P[q][1]); cx.stroke();}}
+    for(i=0;i<N;i++){var d2=P[i][2], wv=(Math.sin(a*7-pts[i][1]*5)+1)/2, hot=wv>.95;
+      cx.fillStyle=hot?'rgba(255,236,200,.95)':rgba(.25+.75*d2); cx.beginPath(); cx.arc(P[i][0],P[i][1],(hot?1.6:.7)+1.6*d2,0,Math.PI*2); cx.fill();}
+  }
+  function loop(now){draw(Math.min(50,now-last)); last=now; requestAnimationFrame(loop);}
+  if(reduce){draw(0);} else {requestAnimationFrame(loop);}
+})();
+</script></body></html>"""
+
+
+def viktor_sphere_html(accent: str, speed: float, caption: str) -> str:
+    return (_SPHERE_TEMPLATE.replace("__ACCENT__", accent).replace("__SPEED__", f"{speed:.2f}")
+            .replace("__CAPTION__", caption))
+
+
+def viktor_masthead_html(username: str, api_ready: bool) -> str:
+    status = "YAPAY ZEKÂ ÇEVRİMİÇİ" if api_ready else "YEREL MOD"
+    dot = "on" if api_ready else ""
+    return ("<div class='vk-band'>"
+            "<div class='vk-band-brand'>V.I.C.T.O.R. <em>// TACTICAL HUD</em></div>"
+            "<div class='vk-band-cells'>"
+            f"<span class='vk-cell'><i class='{dot}'></i>{status}</span>"
+            f"<span class='vk-cell'>OPERATÖR {html.escape(username.upper())}</span>"
+            f"<span class='vk-cell'>{datetime.now().strftime('%d.%m.%Y · %H:%M')}</span>"
+            "</div></div>")
+
+
+def render_viktor_hero(*, safe_name: str, today: date, today_name: str, exam_countdown: str, today_minutes: int,
+                       today_focus_label: str, daily_target: int, done_count: int, task_count: int, review_due: int,
+                       study_streak: int, insight: str, memory_count: int, api_ready: bool) -> None:
+    """Viktor HUD ana ekranı: solda telemetri, ortada küre, sağda komut konsolu. Tüm değerler gerçek kayıtlardan gelir."""
+    if not api_ready:
+        accent, speed, state = "#ffb454", 0.5, "YEREL MOD"
+    elif today_minutes > 0:
+        accent, speed, state = "#ff6a4d", 1.6, "ODAK AKTİF"
+    else:
+        accent, speed, state = "#e8283e", 1.0, "ÇEVRİMİÇİ"
+    focus_pct = min(100, round(100 * today_minutes / max(1, daily_target)))
+    task_pct = round(100 * done_count / task_count) if task_count else 0
+    st.markdown(f"<div class='vk-greet'>Merhaba {safe_name}.</div>"
+                f"<div class='vk-sub'>{today_name}, {today:%d.%m.%Y} · {html.escape(exam_countdown)}</div>", unsafe_allow_html=True)
+    left, center, right = st.columns([1, 1.25, 1.1], gap="medium")
+    with left:
+        st.markdown(
+            "<div class='vk-panel'><div class='vk-panel-head'>Telemetri<span>bugün</span></div>"
+            f"<div class='vk-tele-row'><small>Odak süresi</small><b>{html.escape(today_focus_label)}</b>"
+            f"<div class='vk-bar'><i style='width:{focus_pct}%'></i></div></div>"
+            f"<div class='vk-tele-row'><small>Görevler</small><b>{done_count}/{task_count}</b>"
+            f"<div class='vk-bar'><i style='width:{task_pct}%'></i></div></div>"
+            f"<div class='vk-tele-row'><small>Çalışma serisi</small><b>{study_streak} gün</b></div>"
+            f"<div class='vk-tele-row'><small>Tekrar kuyruğu</small><b>{review_due}</b></div></div>",
+            unsafe_allow_html=True)
+    with center:
+        st.components.v1.html(viktor_sphere_html(accent, speed, f"V.I.C.T.O.R. · {state}"), height=330)
+    with right:
+        st.markdown(
+            "<div class='vk-panel'><div class='vk-panel-head'>Komut konsolu<span>oturum</span></div><div class='vk-console'>"
+            f"<div><span class='p'>&gt;</span><span class='k'>sistem</span>{'yapay zekâ çevrimiçi' if api_ready else 'yerel mod, yapay zekâ anahtarı yok'}</div>"
+            f"<div><span class='p'>&gt;</span><span class='k'>öncelik</span>{html.escape(insight)}</div>"
+            f"<div><span class='p'>&gt;</span><span class='k'>sınav</span>{html.escape(exam_countdown)}</div>"
+            f"<div><span class='p'>&gt;</span><span class='k'>hafıza</span>{memory_count} kayıt</div>"
+            "<div><span class='p'>&gt;</span><span class='vk-cursor'></span></div></div></div>",
+            unsafe_allow_html=True)
 
 
 def studio_mark_html(size: int = 36) -> str:
@@ -2204,13 +2544,13 @@ def ambient_hud_markup() -> str:
 
 
 def render_login() -> None:
-    theme_picker_columns = st.columns([1, 1, 1])
+    theme_picker_columns = st.columns([1, 1.35, 1])
     theme_mode = theme_picker_columns[1].selectbox("Görünüm", ["Açık", "Koyu"], index=1,
                                                      format_func=lambda value: "☀️ Daylight" if value == "Açık" else "🌘 Midnight",
                                                      key="login_theme_mode")
     theme_picker_columns[1].markdown(
         "<div style='height:7px;border-radius:99px;margin:-.45rem 0 .8rem;background:" +
-        ("linear-gradient(90deg,#f7fbff,#ffffff,#147ca1,#16b8cf)" if theme_mode == "Açık" else "linear-gradient(90deg,#080d15,#111b2a,#08c9e5,#ef536f)") +
+        ("linear-gradient(90deg,#f7fbff,#ffffff,#147ca1,#16b8cf)" if theme_mode == "Açık" else "linear-gradient(90deg,#09060a,#2a1119,#e8283e,#ffb454)") +
         "'></div>", unsafe_allow_html=True)
     ambient_login_rules = '''
     [data-testid="stAppViewContainer"]:before { content:"";position:fixed;right:7vw;top:12vh;width:min(54vw,620px);aspect-ratio:1;pointer-events:none;border-radius:50%;opacity:.7;background:radial-gradient(circle,transparent 0 18%,#08c9e522 18.2% 18.5%,transparent 18.7% 34%,#08c9e522 34.2% 34.5%,transparent 34.7% 50%,#ef536f33 50.2% 50.5%,transparent 50.7%);filter:drop-shadow(0 0 50px #08c9e533);animation:login-radar 22s linear infinite; }
@@ -2276,6 +2616,8 @@ def render_login() -> None:
     [data-testid="stRadio"] [role="radiogroup"] label:has(input:checked) { color:#06131a!important;background:linear-gradient(100deg,#82f0fa,#08c9e5 62%,#e96983)!important; }
     [data-testid="stForm"] input:focus { border-color:#08c9e5!important;box-shadow:0 0 0 2px #08c9e533!important; }
     </style>""", unsafe_allow_html=True)
+    if theme_mode != "Açık":
+        st.markdown(f"<style>{VIKTOR_LOGIN_CSS}</style>", unsafe_allow_html=True)
     if theme_mode == "Açık":
         st.markdown("""<style>
         [data-testid="stAppViewContainer"] { background-image:radial-gradient(ellipse at 82% 22%,#08c9e51c,transparent 35%),radial-gradient(ellipse at 14% 82%,#ef536f12,transparent 38%),linear-gradient(145deg,#f5faff,#eaf2f8)!important; }
@@ -2287,8 +2629,9 @@ def render_login() -> None:
         [data-testid="stRadio"] [role="radiogroup"] label { color:#52687a!important; }
         [data-testid="stTabs"] [data-baseweb="tab"] { color:#52687a!important; }
         </style>""", unsafe_allow_html=True)
-        st.markdown(f'<div class="auth-brand">{studio_mark_html(30)} JARVIS · PERSONAL SYSTEM</div>', unsafe_allow_html=True)
-    with st.container(border=True):
+    brand_text = "JARVIS · PERSONAL SYSTEM" if theme_mode == "Açık" else "V.I.C.T.O.R. // TACTICAL HUD"
+    st.markdown(f'<div class="auth-brand">{studio_mark_html(30)} {brand_text}</div>', unsafe_allow_html=True)
+    with hud_panel():
         st.markdown('<div class="auth-title">Hedefine hoş geldin</div><div class="auth-copy">YKS yolculuğunu planla, ilerlemeni takip et ve her gün küçük bir adım daha at.</div><div class="auth-feature-strip"><span>✦ Kişisel çalışma planı</span><span>◷ Günlük odak takibi</span><span>⌁ Güvenli hafıza</span></div>', unsafe_allow_html=True)
         auth_mode = st.radio("Hesap işlemi", ["Giriş yap", "Hesap oluştur"], horizontal=True,
                              label_visibility="collapsed", key="auth_mode")
@@ -2298,11 +2641,14 @@ def render_login() -> None:
                 username = st.text_input("Kullanıcı adı", placeholder="kullaniciadi", max_chars=32, key="login_username")
                 password = st.text_input("Parola", type="default" if show_password else "password",
                                          placeholder="Parolan", max_chars=128, key="login_password")
-                st.caption("Mevcut hesabının parolasını aynen gir. Yeni hesaplarda en az 8 karakterli parola kullanılır.")
+                st.caption("Mevcut hesabının parolasını aynen gir. Yeni hesap parolası 4 rakamdır.")
                 login = st.form_submit_button("Giriş yap  →", use_container_width=True)
             if login:
-                user_id = authenticate(username, password)
-                if user_id is None:
+                lock_wait = login_lock_remaining(username)
+                user_id = None if lock_wait else authenticate(username, password)
+                if lock_wait:
+                    st.error(f"Çok fazla hatalı deneme yapıldı. {lock_wait} saniye sonra yeniden dene.")
+                elif user_id is None:
                     st.error("Kullanıcı adı veya parola eşleşmedi. Parolanı kontrol et; hesabını başka bir kurulumda açtıysan o kurulumun veritabanı bu uygulamaya bağlı olmayabilir.")
                 else:
                     st.session_state.user_id = user_id
@@ -2311,8 +2657,8 @@ def render_login() -> None:
         else:
             with st.form("register_form"):
                 new_username = st.text_input("Kullanıcı adı", placeholder="3–10 karakter", max_chars=10, key="register_username")
-                new_password = st.text_input("Yeni parola", type="password", placeholder="En az 8 karakter", max_chars=128, key="register_password", help="En az 8 karakter; en az bir harf ve bir rakam içermeli.")
-                confirm_password = st.text_input("Yeni parolayı tekrar yaz", type="password", placeholder="Parolanı doğrula", max_chars=128, key="register_password_confirm")
+                new_password = st.text_input("4 rakamlı parola", type="password", placeholder="Örn. 0427", max_chars=4, key="register_password", help="Tam 4 rakam girin. Başında sıfır olabilir.")
+                confirm_password = st.text_input("Parolayı tekrar yaz", type="password", placeholder="4 rakamı tekrar girin", max_chars=4, key="register_password_confirm")
                 register = st.form_submit_button("Hesap oluştur  →", use_container_width=True)
             if register:
                 if new_password != confirm_password:
@@ -2330,9 +2676,11 @@ def render_login() -> None:
         st.caption("Parolan korunur · aynı hesap veritabanının bulunduğu kurulumdan giriş yap")
     with st.expander("Giriş hâlâ olmuyor mu?"):
         st.caption("Kullanıcı adını ve parolayı oluştururken kullandığın uygulama kurulumuyla aynı hesabı kullan. Hesabın başka klasördeki bir veritabanında kalmış olabilir.")
-        st.code(str(DB_PATH), language=None)
+        if os.getenv("JARVIS_DEBUG") == "1":  # sunucu yolunu giriş yapmamış kişiye gösterme
+            st.code(str(DB_PATH), language=None)
 
 def main():
+    st.session_state["_hud_panel_seq"] = 0
     if "user_id" not in st.session_state:
         st.session_state.user_id = None
 
@@ -2342,9 +2690,9 @@ def main():
 
     user_id = st.session_state.user_id
     api_ready = configure_gemini()
-    theme_options = ["Açık", "🦇 Night Ops", "🌌 Violet Pulse", "🔴 Red Alert"]
+    theme_options = [VIKTOR_THEME, "Açık", "🦇 Night Ops", "🌌 Violet Pulse", "🔴 Red Alert"]
     if st.session_state.get("theme_owner_id") != user_id:
-        saved_theme = read_user_json(user_id, "theme_preference", "🦇 Night Ops")
+        saved_theme = read_user_json(user_id, "theme_preference", VIKTOR_THEME)
         legacy_themes = {"Koyu": "🦇 Night Ops", "⚡ Stark Core": "🦇 Night Ops", "🕸️ Parker Pulse": "🌌 Violet Pulse", "🔥 Alev Kanatlı": "🔴 Red Alert", "🌌 Kozmik Anka": "🌌 Violet Pulse"}
         saved_theme = legacy_themes.get(saved_theme, saved_theme)
         st.session_state["theme_mode"] = saved_theme if saved_theme in theme_options else "🦇 Night Ops"
@@ -2358,9 +2706,13 @@ def main():
         safe_sidebar_name = html.escape(st.session_state.get("username", "Kullanıcı"), quote=True)
         st.markdown(f'<div class="sidebar-profile"><span class="sidebar-avatar">{safe_sidebar_name[:1].upper()}</span><span><b>{safe_sidebar_name}</b><small>Sistemin hazır</small></span><i></i></div>', unsafe_allow_html=True)
         st.button("Çıkış yap", use_container_width=True, on_click=logout_user)
-        st.download_button("⬇️ Hesap verilerimi yedekle", data=account_backup(user_id),
-                           file_name=f"yks_kocu_yedek_{st.session_state.get('username', 'hesap')}.json",
-                           mime="application/json", use_container_width=True)
+        backup_key = f"backup_bytes_{user_id}"
+        if st.button("⬇️ Yedek hazırla", key="prepare_backup", use_container_width=True):
+            st.session_state[backup_key] = account_backup(user_id)
+        if st.session_state.get(backup_key):
+            st.download_button("Yedeği indir", data=st.session_state[backup_key], key="download_backup",
+                               file_name=f"yks_kocu_yedek_{st.session_state.get('username', 'hesap')}.json",
+                               mime="application/json", use_container_width=True)
         with st.expander("Yedekten geri yükle"):
             backup_upload = st.file_uploader("Hesap yedeği veya çevrimdışı değişiklik JSON'u", type=["json"], key="restore_backup_file")
             if backup_upload and st.button("Yedeği bu hesaba uygula", key="restore_backup_button", use_container_width=True):
@@ -2368,16 +2720,18 @@ def main():
                 (st.success if restored else st.error)(restore_message)
                 if restored:
                     st.rerun()
-        theme_labels = {"Açık": "☀️ Daylight", "🦇 Night Ops": "🦇 Night Ops · graphite / blue",
+        theme_labels = {VIKTOR_THEME: "🛰️ Viktor HUD · kırmızı / amber", "Açık": "☀️ Daylight", "🦇 Night Ops": "🦇 Night Ops · graphite / blue",
                         "🌌 Violet Pulse": "🌌 Violet Pulse · purple / blue", "🔴 Red Alert": "🔴 Red Alert · red / green"}
         theme_mode = st.selectbox("Görünüm stüdyosu", theme_options, key="theme_mode",
                                   format_func=lambda value: theme_labels.get(value, value),
                                   on_change=persist_theme_preference, args=(user_id,))
-        theme_descriptions = {"Açık": "Açık yüzeyler · mavi ve mor etkileşimler",
+        theme_descriptions = {VIKTOR_THEME: "Koyu kırmızı · amber veri · köşe ayraçlı paneller",
+                              "Açık": "Açık yüzeyler · mavi ve mor etkileşimler",
                               "🦇 Night Ops": "Grafit · gece mavisi · kontrollü mor ışık",
                               "🌌 Violet Pulse": "Koyu mor · elektrik mavisi · yumuşak geçişler",
                               "🔴 Red Alert": "Grafit · uyarılarda kırmızı · tamamlananda yeşil"}
-        palette = {"Açık": "linear-gradient(90deg,#f7fbff,#ffffff,#748cff,#9a70ed)",
+        palette = {VIKTOR_THEME: "linear-gradient(90deg,#09060a,#2a1119,#e8283e,#ffb454)",
+                   "Açık": "linear-gradient(90deg,#f7fbff,#ffffff,#748cff,#9a70ed)",
                    "🦇 Night Ops": "linear-gradient(90deg,#090b12,#15192a,#5979ed,#8a6adf)",
                    "🌌 Violet Pulse": "linear-gradient(90deg,#0a0912,#211735,#9160e9,#498ed9)",
                    "🔴 Red Alert": "linear-gradient(90deg,#0d0c12,#25131e,#df5262,#60c691)"}
@@ -2571,119 +2925,11 @@ def main():
     @media(prefers-reduced-motion:reduce) { .stark-reactor { animation:none!important; } }
     @media(max-width:760px) { .app-masthead { margin:0 0 1rem; }.app-masthead-date { display:none; }.hero-card { padding:1.4rem!important;min-height:235px!important; }.stark-reactor { min-width:112px!important;width:30%!important; }.quick-access-title { font-size:1rem!important; }.study-heatmap { gap:4px;padding:.65rem; } }
     </style>""", unsafe_allow_html=True)
-    # Son tasarım katmanı: mobil taşmaları azaltır ve etkileşimleri tutarlılaştırır.
-    st.markdown("""<style>
-    [data-testid="stMainBlockContainer"] {
-      width: min(100% - 2rem, 1480px);
-      padding-top: 1.15rem;
-    }
-    [data-testid="stSidebar"] {
-      box-shadow: 12px 0 40px rgba(0,0,0,.12);
-    }
-    [data-testid="stSidebar"] [data-testid="stRadio"] label {
-      min-height: 42px;
-    }
-    .stButton button, .stDownloadButton button, .stLinkButton a {
-      min-height: 42px;
-      border-radius: 12px;
-      font-weight: 700;
-      transition: transform .18s ease, box-shadow .18s ease, filter .18s ease;
-    }
-    .stTextInput input, .stTextArea textarea, .stNumberInput input,
-    .stDateInput input, .stTimeInput input {
-      min-height: 43px;
-      border-radius: 11px;
-    }
-    [data-testid="stMetric"] {
-      border-radius: 17px;
-      backdrop-filter: blur(12px);
-    }
-    [data-testid="stExpander"], [data-testid="stVerticalBlockBorderWrapper"] {
-      border-radius: 16px;
-    }
-    [data-testid="stTabs"] [data-baseweb="tab"] {
-      white-space: nowrap;
-    }
-    button:focus-visible, a:focus-visible, input:focus-visible,
-    textarea:focus-visible, [role="radio"]:focus-visible {
-      outline: 2px solid #36d8ee !important;
-      outline-offset: 3px !important;
-    }
-    @media (max-width: 760px) {
-      [data-testid="stMainBlockContainer"] {
-        width: 100%;
-        padding: .75rem .85rem 2.5rem;
-      }
-      .app-masthead {
-        padding: .65rem .75rem;
-        gap: .5rem;
-      }
-      .app-masthead-brand {
-        font-size: .64rem;
-        letter-spacing: .08em;
-      }
-      .app-masthead-status {
-        margin: 0;
-        font-size: .58rem;
-      }
-      .hero-card {
-        min-height: 215px !important;
-        padding: 1.25rem !important;
-        border-radius: 18px !important;
-      }
-      .hero-card h1 {
-        font-size: clamp(1.55rem, 7vw, 2.1rem) !important;
-      }
-      .stark-reactor {
-        min-width: 94px !important;
-        width: 27% !important;
-      }
-      .st-key-home_feature_cards {
-        overflow-x: visible !important;
-        cursor: default !important;
-      }
-      .st-key-home_feature_cards [data-testid="stHorizontalBlock"] {
-        min-width: 0 !important;
-        flex-wrap: wrap !important;
-        gap: .7rem !important;
-      }
-      .st-key-home_feature_cards [data-testid="column"] {
-        min-width: min(100%, 240px) !important;
-        flex: 1 1 240px !important;
-      }
-      [data-testid="stTabs"] [data-baseweb="tab-list"] {
-        overflow-x: auto;
-        scrollbar-width: thin;
-      }
-      [data-testid="stTabs"] [data-baseweb="tab"] {
-        padding: 0 .7rem;
-        font-size: .78rem;
-      }
-      .recommendation-card {
-        grid-template-columns: 1fr;
-      }
-      .study-heatmap {
-        gap: 3px;
-        padding: .5rem;
-      }
-    }
-    @media (hover: none) {
-      .soft-card:hover, .bento-card:hover,
-      [data-testid="stMetric"]:hover {
-        transform: none !important;
-      }
-    }
-    @media (prefers-reduced-motion: reduce) {
-      *, *::before, *::after {
-        animation-duration: .01ms !important;
-        animation-iteration-count: 1 !important;
-        scroll-behavior: auto !important;
-        transition-duration: .01ms !important;
-      }
-    }
-    </style>""", unsafe_allow_html=True)
-
-    st.markdown(f"<div class='app-masthead'><div class='app-masthead-brand'>{studio_mark_html(34)} JARVIS // PERSONAL SYSTEM</div><span class='app-masthead-status'><i></i>{'AI ONLINE' if api_ready else 'LOCAL MODE'}</span><span class='app-masthead-date'>{datetime.now().strftime('%d.%m.%Y · %H:%M')}</span></div>", unsafe_allow_html=True)
+    if is_viktor_theme():
+        st.markdown(f"<style>{VIKTOR_CSS}</style>", unsafe_allow_html=True)
+        st.markdown(viktor_masthead_html(st.session_state.get("username", "Operatör"), api_ready), unsafe_allow_html=True)
+    else:
+        st.markdown(f"<div class='app-masthead'><div class='app-masthead-brand'>{studio_mark_html(34)} JARVIS // PERSONAL SYSTEM</div><span class='app-masthead-status'><i></i>{'AI ONLINE' if api_ready else 'LOCAL MODE'}</span><span class='app-masthead-date'>{datetime.now().strftime('%d.%m.%Y · %H:%M')}</span></div>", unsafe_allow_html=True)
     st.markdown(ambient_hud_markup(), unsafe_allow_html=True)
 
     current_view = st.session_state.get("active_view", "⌂ Genel Bakış")
@@ -2768,7 +3014,7 @@ def main():
         if not due_mistakes:
             st.markdown("<div class='empty-state'>Bugün için bekleyen tekrar yok. Yanlış sorularını kaydettiğinde uygun zamanda burada görünür.</div>", unsafe_allow_html=True)
         for mistake in due_mistakes:
-            with st.container(border=True):
+            with hud_panel():
                 st.markdown(f"**{html.escape(mistake.get('subject', 'Ders'))} · {html.escape(mistake.get('topic', 'Konu'))}**")
                 st.caption(f"Hata türü: {mistake.get('error_kind', 'Belirtilmedi')} · Başarılı tekrar: {mistake.get('review_count', 0)} · Hâkimiyet: {mistake.get('confidence', 1)}/5")
                 with st.expander("Çözüm analizini aç"):
@@ -2855,7 +3101,7 @@ def main():
             topic_metrics[2].metric("Tekrar sırası", review_topics)
             st.progress(mastered_topics / max(1, total_topics), text=f"Konu hâkimiyeti · %{round(100 * mastered_topics / max(1, total_topics))}")
             for row in visible_topics:
-                with st.container(border=True):
+                with hud_panel():
                     topic_cols = st.columns([2.15, 1.1, 1.3, .48, 1.25])
                     prereq_text = f" · Önce: {html.escape(row.get('prerequisite'))}" if row.get("prerequisite") else ""
                     topic_cols[0].markdown(f"**{row.get('track', 'TYT')} · {html.escape(row.get('subject', 'Ders'))}**  \n{html.escape(row.get('topic', 'Konu'))}{prereq_text}")
@@ -3056,7 +3302,7 @@ def main():
                 except ValueError:
                     continue
                 days_left = (exam_day - date.today()).days
-                with st.container(border=True):
+                with hud_panel():
                     item_col, goal_col, del_col = st.columns([2.1, 1.4, .65])
                     item_col.markdown(f"**{html.escape(item.get('name','Sınav'))}**  \n{html.escape(item.get('type',''))} · {exam_day:%d.%m.%Y}")
                     if days_left >= 0:
@@ -3352,7 +3598,6 @@ def main():
                     if st.session_state.get("exam_predictor_report"):
                         st.markdown(st.session_state.exam_predictor_report)
             try:
-                import pandas as pd
                 ordered_results = sorted(results, key=lambda item: item.get("date", ""))
                 latest = ordered_results[-1]
                 sections = list(latest.get("subject_max", {}).items()) or [("Türkçe", 40), ("Matematik", 40), ("Sosyal", 20), ("Fen", 20)]
