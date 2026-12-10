@@ -307,8 +307,13 @@ def create_account(username: str, password: str):
     username = username.strip()
     if not re.fullmatch(r"[A-Za-z0-9_.-]{3,10}", username):
         return None, "Kullanıcı adı 3–10 karakter olmalı; İngilizce harf, rakam, nokta, tire veya alt çizgi kullanın."
-    if not re.fullmatch(r"\d{4}", password):
-        return None, "Parola tam olarak 4 rakamdan oluşmalı."
+    # Yeni hesaplarda kısa PIN yerine daha güçlü parola kullan.
+    # Mevcut hesapların giriş akışı authenticate() içinde değişmediği için
+    # eski parolalar çalışmaya devam eder.
+    if not isinstance(password, str) or not 8 <= len(password) <= 128:
+        return None, "Parola 8–128 karakter arasında olmalı."
+    if not re.search(r"[A-Za-z]", password) or not re.search(r"\d", password):
+        return None, "Parola en az bir harf ve bir rakam içermeli."
     salt = os.urandom(16).hex()
     try:
         with db_connect() as db:
@@ -1968,7 +1973,7 @@ def render_focus_timer(user_id: int) -> None:
         return
 
     target_seconds = int(state.get("focus_timer_duration", 25)) * 60
-    remaining = int(state.get("focus_timer_remaining", 0)) if paused else max(0, int(state.focus_timer_deadline - time.time()))
+    remaining = int(state.get("focus_timer_remaining", 0)) if paused else max(0, int(state.get("focus_timer_deadline", time.time()) - time.time()))
     mins, secs = divmod(remaining, 60)
     st.markdown(
         f"<div class='focus-timer-card'><div class='focus-live'>● CANLI ODAK</div><div class='focus-clock'>{mins:02d}:{secs:02d}</div>"
@@ -2279,7 +2284,7 @@ h1,h2,h3,h4 { font-family:var(--vk-ui) !important; font-weight:700 !important; l
 [data-testid="stMetricLabel"] p { color:var(--vk-dim) !important; font-weight:600; }
 
 /* paneller: köşe ayraçları */
-[data-testid="stMetric"],.soft-card,.bento-card,.feature-card,[data-testid="stExpander"],[data-testid="stVerticalBlockBorderWrapper"],[data-testid="stForm"],
+[data-testid="stMetric"],.soft-card,.bento-card,.feature-card,[data-testid="stExpander"],[data-testid="stVerticalBlockBorderWrapper"],
 [data-testid="stChatMessage"],.calendar-day,.study-heatmap,.week-empty,.empty-state,.recommendation-card,.feature-active-summary,.vk-panel,[class*="st-key-hud_panel_"],
 .st-key-home_weather_panel,.st-key-home_tasks_panel {
   --c:var(--vk-red);
@@ -2355,6 +2360,16 @@ a { color:var(--vk-amber); }
 [data-testid="stSidebar"] [data-testid="stRadio"] label > div:first-child:not(:has([data-testid="stMarkdownContainer"])),
 .st-key-primary_nav_container [data-testid="stRadio"] label > div:first-child:not(:has([data-testid="stMarkdownContainer"])) { display:none !important; }
 
+h1,h2,h3,h4,.discover-title,[data-testid="stHeading"] h1,[data-testid="stHeading"] h2,[data-testid="stHeading"] h3 { color:var(--vk-text) !important; }
+.discover-subtitle,.recommendation-card p { color:var(--vk-dim) !important; }
+.recommendation-card h3 { color:var(--vk-text) !important; }
+.recommendation-eyebrow { color:var(--vk-amber) !important; }
+.recommendation-icon { border-color:var(--vk-red) !important; color:var(--vk-amber) !important; background:#2a1119 !important; box-shadow:none !important; }
+[data-testid="stForm"] { background:#0f070b !important; border:1px solid #3a1620 !important; border-radius:2px !important; box-shadow:none !important; }
+[data-testid="stBottom"],[data-testid="stBottom"] > div,[data-testid="stBottomBlockContainer"] { background:transparent !important; }
+[data-testid="stChatInput"] { background:#0d060a !important; border:1px solid #4d1822 !important; border-radius:2px !important; box-shadow:none !important; }
+[data-testid="stChatInput"] textarea,[data-testid="stChatInput"] > div { background:transparent !important; color:var(--vk-text) !important; border:0 !important; }
+[data-testid="stSelectbox"] div:has(> input) * { color:var(--vk-text) !important; }
 /* üst bant */
 .vk-band { display:flex; align-items:stretch; justify-content:space-between; margin:-.5rem 0 1.2rem; border:1px solid var(--vk-edge); border-top:2px solid var(--vk-red);
   background:linear-gradient(90deg,#1f0b12,#0f0609 55%,#1f0b12); }
@@ -2641,7 +2656,7 @@ def render_login() -> None:
                 username = st.text_input("Kullanıcı adı", placeholder="kullaniciadi", max_chars=32, key="login_username")
                 password = st.text_input("Parola", type="default" if show_password else "password",
                                          placeholder="Parolan", max_chars=128, key="login_password")
-                st.caption("Mevcut hesabının parolasını aynen gir. Yeni hesap parolası 4 rakamdır.")
+                st.caption("Mevcut hesabının parolasını aynen gir. Yeni hesaplarda en az 8 karakterli parola kullanılır.")
                 login = st.form_submit_button("Giriş yap  →", use_container_width=True)
             if login:
                 lock_wait = login_lock_remaining(username)
@@ -2657,8 +2672,8 @@ def render_login() -> None:
         else:
             with st.form("register_form"):
                 new_username = st.text_input("Kullanıcı adı", placeholder="3–10 karakter", max_chars=10, key="register_username")
-                new_password = st.text_input("4 rakamlı parola", type="password", placeholder="Örn. 0427", max_chars=4, key="register_password", help="Tam 4 rakam girin. Başında sıfır olabilir.")
-                confirm_password = st.text_input("Parolayı tekrar yaz", type="password", placeholder="4 rakamı tekrar girin", max_chars=4, key="register_password_confirm")
+                new_password = st.text_input("Yeni parola", type="password", placeholder="En az 8 karakter", max_chars=128, key="register_password", help="En az 8 karakter; en az bir harf ve bir rakam içermeli.")
+                confirm_password = st.text_input("Yeni parolayı tekrar yaz", type="password", placeholder="Parolanı doğrula", max_chars=128, key="register_password_confirm")
                 register = st.form_submit_button("Hesap oluştur  →", use_container_width=True)
             if register:
                 if new_password != confirm_password:
@@ -2925,6 +2940,118 @@ def main():
     @media(prefers-reduced-motion:reduce) { .stark-reactor { animation:none!important; } }
     @media(max-width:760px) { .app-masthead { margin:0 0 1rem; }.app-masthead-date { display:none; }.hero-card { padding:1.4rem!important;min-height:235px!important; }.stark-reactor { min-width:112px!important;width:30%!important; }.quick-access-title { font-size:1rem!important; }.study-heatmap { gap:4px;padding:.65rem; } }
     </style>""", unsafe_allow_html=True)
+    # Son tasarım katmanı: mobil taşmaları azaltır ve etkileşimleri tutarlılaştırır.
+    st.markdown("""<style>
+    [data-testid="stMainBlockContainer"] {
+      width: min(100% - 2rem, 1480px);
+      padding-top: 1.15rem;
+    }
+    [data-testid="stSidebar"] {
+      box-shadow: 12px 0 40px rgba(0,0,0,.12);
+    }
+    [data-testid="stSidebar"] [data-testid="stRadio"] label {
+      min-height: 42px;
+    }
+    .stButton button, .stDownloadButton button, .stLinkButton a {
+      min-height: 42px;
+      border-radius: 12px;
+      font-weight: 700;
+      transition: transform .18s ease, box-shadow .18s ease, filter .18s ease;
+    }
+    .stTextInput input, .stTextArea textarea, .stNumberInput input,
+    .stDateInput input, .stTimeInput input {
+      min-height: 43px;
+      border-radius: 11px;
+    }
+    [data-testid="stMetric"] {
+      border-radius: 17px;
+      backdrop-filter: blur(12px);
+    }
+    [data-testid="stExpander"], [data-testid="stVerticalBlockBorderWrapper"] {
+      border-radius: 16px;
+    }
+    [data-testid="stTabs"] [data-baseweb="tab"] {
+      white-space: nowrap;
+    }
+    button:focus-visible, a:focus-visible, input:focus-visible,
+    textarea:focus-visible, [role="radio"]:focus-visible {
+      outline: 2px solid #36d8ee !important;
+      outline-offset: 3px !important;
+    }
+    @media (max-width: 760px) {
+      [data-testid="stMainBlockContainer"] {
+        width: 100%;
+        padding: .75rem .85rem 2.5rem;
+      }
+      .app-masthead {
+        padding: .65rem .75rem;
+        gap: .5rem;
+      }
+      .app-masthead-brand {
+        font-size: .64rem;
+        letter-spacing: .08em;
+      }
+      .app-masthead-status {
+        margin: 0;
+        font-size: .58rem;
+      }
+      .hero-card {
+        min-height: 215px !important;
+        padding: 1.25rem !important;
+        border-radius: 18px !important;
+      }
+      .hero-card h1 {
+        font-size: clamp(1.55rem, 7vw, 2.1rem) !important;
+      }
+      .stark-reactor {
+        min-width: 94px !important;
+        width: 27% !important;
+      }
+      .st-key-home_feature_cards {
+        overflow-x: visible !important;
+        cursor: default !important;
+      }
+      .st-key-home_feature_cards [data-testid="stHorizontalBlock"] {
+        min-width: 0 !important;
+        flex-wrap: wrap !important;
+        gap: .7rem !important;
+      }
+      .st-key-home_feature_cards [data-testid="column"] {
+        min-width: min(100%, 240px) !important;
+        flex: 1 1 240px !important;
+      }
+      [data-testid="stTabs"] [data-baseweb="tab-list"] {
+        overflow-x: auto;
+        scrollbar-width: thin;
+      }
+      [data-testid="stTabs"] [data-baseweb="tab"] {
+        padding: 0 .7rem;
+        font-size: .78rem;
+      }
+      .recommendation-card {
+        grid-template-columns: 1fr;
+      }
+      .study-heatmap {
+        gap: 3px;
+        padding: .5rem;
+      }
+    }
+    @media (hover: none) {
+      .soft-card:hover, .bento-card:hover,
+      [data-testid="stMetric"]:hover {
+        transform: none !important;
+      }
+    }
+    @media (prefers-reduced-motion: reduce) {
+      *, *::before, *::after {
+        animation-duration: .01ms !important;
+        animation-iteration-count: 1 !important;
+        scroll-behavior: auto !important;
+        transition-duration: .01ms !important;
+      }
+    }
+    </style>""", unsafe_allow_html=True)
+
     if is_viktor_theme():
         st.markdown(f"<style>{VIKTOR_CSS}</style>", unsafe_allow_html=True)
         st.markdown(viktor_masthead_html(st.session_state.get("username", "Operatör"), api_ready), unsafe_allow_html=True)
@@ -3813,4 +3940,3 @@ def main():
 
 if __name__ == "__main__":
     main()
-
