@@ -310,8 +310,8 @@ def create_account(username: str, password: str):
     # Yeni hesaplarda kısa PIN yerine daha güçlü parola kullan.
     # Mevcut hesapların giriş akışı authenticate() içinde değişmediği için
     # eski parolalar çalışmaya devam eder.
-    if not isinstance(password, str) or not 8 <= len(password) <= 128:
-        return None, "Parola 8–128 karakter arasında olmalı."
+    if not isinstance(password, str) or not 4 <= len(password) <= 8:
+        return None, "Parola 4–8karakter arasında olmalı."
     if not re.search(r"[A-Za-z]", password) or not re.search(r"\d", password):
         return None, "Parola en az bir harf ve bir rakam içermeli."
     salt = os.urandom(16).hex()
