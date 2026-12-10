@@ -1,7 +1,7 @@
 """JARVIS Personal System - Streamlit uygulaması.
 
 Kurulum: pip install -r requirements.txt
-API anahtarı: .streamlit/secrets.toml içine GEMINI_API_KEY = "..."
+API anahtarı: .streamlit/secrets.toml içine GEMINI_API_KEY = "AQ.Ab8RN6K9wihFurJEEMOIw-"
 """
 
 from __future__ import annotations
